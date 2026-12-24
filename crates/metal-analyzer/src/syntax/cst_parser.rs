@@ -286,6 +286,7 @@ impl<'a> Parser<'a> {
 
             // Parse template parameters
             while !self.at(SyntaxKind::Greater) && !self.is_eof() {
+                let start = self.pos;
                 self.skip_trivia();
                 self.start_node(SyntaxKind::TemplateParameter);
 
@@ -297,6 +298,10 @@ impl<'a> Parser<'a> {
                 }
 
                 self.skip_trivia();
+                if self.at(SyntaxKind::Ellipsis) {
+                    self.bump();
+                    self.skip_trivia();
+                }
 
                 // Parse parameter name
                 if self.at(SyntaxKind::Ident) {
@@ -324,8 +329,8 @@ impl<'a> Parser<'a> {
 
                 self.skip_trivia();
 
-                // Handle comma between parameters
-                if self.at(SyntaxKind::Comma) {
+                // Always advance past unrecognized syntax while editing.
+                if self.at(SyntaxKind::Comma) || self.pos == start {
                     self.bump();
                 }
             }
