@@ -10,7 +10,10 @@ use crate::{
     progress::ProgressToken,
     semantic_tokens::get_legend,
     server::{
-        diagnostics::{compile_filtered_diagnostics_for_document, compute_include_paths_for_uri_cached},
+        diagnostics::{
+            build_workspace_scan_exclude_prefixes, compile_filtered_diagnostics_for_document,
+            compute_include_paths_for_uri_cached, is_path_excluded,
+        },
         formatting::{FormattingError, format_document},
         header_owners::{collect_included_headers, normalize_path, update_owner_links},
         settings::ServerSettings,
@@ -482,32 +485,58 @@ impl LanguageServer for MetalLanguageServer {
         if let Some(text) = self.document_store.get_content(&uri) {
             let provider = self.definition_provider.clone();
             let includes = self.include_paths(&uri).await;
-            if let Ok(path) = uri.to_file_path()
-                && path.extension().is_some_and(|ext| ext == "metal")
-            {
-                let headers = collect_included_headers(&path, &text, &includes);
-                update_owner_links(&self.header_owners, &self.owner_headers, &path, headers);
-            }
             let revision = provider.document_revision(&uri, &text);
             let file_path = uri.to_file_path().ok();
+            let workspace_roots = self
+                .workspace_roots
+                .read()
+                .await
+                .iter()
+                .filter_map(|folder| folder.uri.to_file_path().ok())
+                .collect::<Vec<_>>();
+            let exclude_paths = settings.indexing.exclude_paths.clone();
+            let max_file_size = settings.indexing.max_file_size_bytes();
+            let header_owners = self.header_owners.clone();
+            let owner_headers = self.owner_headers.clone();
             let document_index_queue = self.document_index_queue.clone();
             let client = self.client.clone();
             let fname = filename.clone();
             let allow_client_info_logs = settings.logging.level.allows_info();
             let indexing_enabled = settings.indexing.enable;
             tokio::spawn(async move {
-                if indexing_enabled {
-                    let _permit = document_index_queue.lock().await;
-                    let _ = tokio::task::spawn_blocking(move || {
+                let _permit = if indexing_enabled {
+                    Some(document_index_queue.lock().await)
+                } else {
+                    None
+                };
+                let _ = tokio::task::spawn_blocking(move || {
+                    let normalized = file_path.map(|path| normalize_path(&path));
+                    if let Some(path) = normalized.as_ref() {
+                        crate::definition::index_cache::InputStamp::invalidate(&BTreeSet::from([path.clone()]));
+                        if path.extension().is_some_and(|ext| ext == "metal") {
+                            let headers = collect_included_headers(path, &text, &includes);
+                            update_owner_links(&header_owners, &owner_headers, path, headers);
+                        }
+                    }
+                    if indexing_enabled {
                         if let Some(revision) = revision {
                             provider.index_revision(&uri, &text, &includes, revision);
                         }
-                        if let Some(path) = file_path {
-                            provider.index_workspace_file(&path, &includes);
+                        if let Some(path) = normalized
+                            && path.extension().is_some_and(|ext| ext == "metal")
+                        {
+                            let normalized_roots: Vec<_> = workspace_roots.iter().map(|root| normalize_path(root)).collect();
+                            let exclusions = build_workspace_scan_exclude_prefixes(&workspace_roots, &exclude_paths);
+                            if normalized_roots.iter().any(|root| path.starts_with(root))
+                                && !is_path_excluded(&path, &exclusions)
+                                && path.metadata().is_ok_and(|metadata| metadata.len() <= max_file_size)
+                            {
+                                provider.index_workspace_file(&path, &includes);
+                            }
                         }
-                    })
-                    .await;
-                }
+                    }
+                })
+                .await;
                 if allow_client_info_logs {
                     let _ = AssertUnwindSafe(
                         client.log_message(MessageType::INFO, prefixed_client_message(format!("Re-indexed {fname}"))),
@@ -529,8 +558,10 @@ impl LanguageServer for MetalLanguageServer {
         self.document_trees.remove(&uri);
         self.symbol_provider.remove_file(&uri);
         if let Ok(path) = uri.to_file_path() {
-            let cache_key = dunce::canonicalize(&path).unwrap_or(path);
-            self.include_paths_cache.remove(&cache_key);
+            let include_paths_cache = self.include_paths_cache.clone();
+            tokio::task::spawn_blocking(move || {
+                include_paths_cache.remove(&normalize_path(&path));
+            });
         }
         if self.settings_snapshot().await.diagnostics.scope.is_workspace() {
             self.diagnostics_cache.remove(&uri);

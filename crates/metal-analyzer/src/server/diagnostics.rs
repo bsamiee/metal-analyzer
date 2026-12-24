@@ -541,7 +541,7 @@ fn should_descend_into_workspace_entry(
     !matches!(name, "target" | "build" | "node_modules" | "out" | "bin" | "obj" | "DerivedData")
 }
 
-fn build_workspace_scan_exclude_prefixes(
+pub(crate) fn build_workspace_scan_exclude_prefixes(
     workspace_roots: &[PathBuf],
     exclude_paths: &[String],
 ) -> Vec<PathBuf> {
@@ -569,7 +569,7 @@ fn build_workspace_scan_exclude_prefixes(
     excluded_prefixes
 }
 
-fn is_path_excluded(
+pub(crate) fn is_path_excluded(
     path: &Path,
     excluded_prefixes: &[PathBuf],
 ) -> bool {
