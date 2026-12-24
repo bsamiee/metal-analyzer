@@ -227,11 +227,14 @@ impl BackgroundHandle {
             handles.push(tokio::spawn(async move {
                 let _permit = sem.acquire().await;
                 let include_paths = compute_include_paths_for(&path, &roots, &compiler);
-                if let Ok(source) = tokio::fs::read_to_string(&path).await {
-                    let headers = collect_included_headers(&path, &source, &include_paths);
-                    update_owner_links(&header_owners, &owner_headers, &path, headers);
-                }
-                let ok = provider.index_workspace_file(&path, &include_paths);
+                let index_path = path.clone();
+                let ok = tokio::task::spawn_blocking(move || {
+                    if let Ok(source) = std::fs::read_to_string(&index_path) {
+                        let headers = collect_included_headers(&index_path, &source, &include_paths);
+                        update_owner_links(&header_owners, &owner_headers, &index_path, headers);
+                    }
+                    provider.index_workspace_file(&index_path, &include_paths)
+                }).await.unwrap_or(false);
                 count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 (path, ok)
             }));
@@ -531,8 +534,13 @@ fn compute_include_paths_for(
     compiler: &crate::metal::compiler::MetalCompiler,
 ) -> Vec<String> {
     let mut paths = crate::metal::compiler::compute_include_paths(file, Some(workspace_roots));
-    let system_paths = compiler.get_system_include_paths();
-    paths.extend(system_paths.iter().map(|p| p.display().to_string()));
+    paths.extend(
+        compiler
+            .get_include_paths()
+            .into_iter()
+            .chain(compiler.get_system_include_paths())
+            .map(|p| p.display().to_string()),
+    );
     paths
 }
 
@@ -555,9 +563,7 @@ pub(super) async fn compute_include_paths_for_uri_cached(
         return entry.1.clone();
     }
 
-    let mut paths = crate::metal::compiler::compute_include_paths(&cache_key, Some(workspace_roots));
-    let system_paths = compiler.get_system_include_paths();
-    paths.extend(system_paths.iter().map(|p| p.display().to_string()));
+    let paths = compute_include_paths_for(&cache_key, workspace_roots, compiler);
     include_paths_cache.insert(cache_key, (workspace_generation, paths.clone()));
     paths
 }

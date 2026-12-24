@@ -40,6 +40,9 @@ impl LanguageServer for MetalLanguageServer {
                 name: "root".to_string(),
             }];
         }
+        self.compiler.set_workspace_roots(
+            self.workspace_roots.read().await.iter().filter_map(|folder| folder.uri.to_file_path().ok()).collect(),
+        );
         self.workspace_generation.fetch_add(1, Ordering::Relaxed);
         self.include_paths_cache.clear();
 
@@ -171,6 +174,12 @@ impl LanguageServer for MetalLanguageServer {
         let text = params.text_document.text;
         let version = params.text_document.version;
         let filename = short_name(&uri);
+        self.document_store.open(uri.clone(), text.clone(), version);
+        let ast_revision = self.definition_provider.begin_document(&uri, &text);
+        let tree = SyntaxTree::parse(&text);
+        self.document_trees.insert(uri.clone(), tree);
+        self.symbol_provider.scan_file(&uri, &text);
+
         let settings = self.settings_snapshot().await;
         let diagnostics_on_type = settings.diagnostics.on_type;
         let indexing_enabled = settings.indexing.enable;
@@ -184,12 +193,6 @@ impl LanguageServer for MetalLanguageServer {
             .catch_unwind()
             .await;
         }
-
-        // Lightweight synchronous work only.
-        self.document_store.open(uri.clone(), text.clone(), version);
-        let tree = SyntaxTree::parse(&text);
-        self.document_trees.insert(uri.clone(), tree.clone());
-        self.symbol_provider.scan_file(&uri, &text);
 
         // Heavy work (include paths, diagnostics, AST indexing) in background
         // so the editor gets a response immediately.
@@ -205,6 +208,7 @@ impl LanguageServer for MetalLanguageServer {
         let include_paths_cache = self.include_paths_cache.clone();
         let workspace_generation = self.workspace_generation.load(Ordering::Relaxed);
         let fname = filename.clone();
+        let document_index_queue = self.document_index_queue.clone();
 
         let diagnostics_generation_value = if diagnostics_on_type {
             let mut g = diagnostics_generation.entry(uri.clone()).or_insert(0);
@@ -215,6 +219,9 @@ impl LanguageServer for MetalLanguageServer {
         };
 
         tokio::spawn(async move {
+            if !provider.is_document_revision(&uri, ast_revision) {
+                return;
+            }
             // Compute include paths once.
             compiler.ensure_system_includes_ready().await;
             let includes = compute_include_paths_for_uri_cached(
@@ -249,7 +256,8 @@ impl LanguageServer for MetalLanguageServer {
                     )
                     .await;
 
-                    let still_latest = diagnostics_generation.get(&uri).is_some_and(|current| *current == generation);
+                    let still_latest = provider.is_document_revision(&uri, ast_revision)
+                        && diagnostics_generation.get(&uri).is_some_and(|current| *current == generation);
                     if still_latest {
                         let result =
                             AssertUnwindSafe(client.publish_diagnostics(uri.clone(), diagnostics, Some(version)))
@@ -262,10 +270,13 @@ impl LanguageServer for MetalLanguageServer {
                 }
             }
 
-            // AST indexing.
-            if indexing_enabled {
-                provider.index_document(&uri, &text, &includes);
-                if allow_client_info_logs {
+            if indexing_enabled && provider.is_document_revision(&uri, ast_revision) {
+                let _permit = document_index_queue.lock().await;
+                let indexed =
+                    tokio::task::spawn_blocking(move || provider.index_revision(&uri, &text, &includes, ast_revision))
+                        .await
+                        .unwrap_or(false);
+                if indexed && allow_client_info_logs {
                     let _ =
                         AssertUnwindSafe(client.log_message(
                             MessageType::INFO,
@@ -290,24 +301,16 @@ impl LanguageServer for MetalLanguageServer {
         let Some(text) = self.document_store.get_content(&uri) else {
             return;
         };
+        let ast_revision = self.definition_provider.begin_document(&uri, &text);
+        let tree = SyntaxTree::parse(&text);
+        self.document_trees.insert(uri.clone(), tree);
+        self.symbol_provider.scan_file(&uri, &text);
+
         let settings = self.settings_snapshot().await;
         let diagnostics_on_type = settings.diagnostics.on_type;
         let diagnostics_debounce_ms = settings.diagnostics.debounce_ms;
         let indexing_enabled = settings.indexing.enable;
-
-        // Lightweight synchronous work only: parse tree + symbol scan.
-        let tree = SyntaxTree::parse(&text);
-        self.document_trees.insert(uri.clone(), tree.clone());
-        self.symbol_provider.scan_file(&uri, &text);
-
-        // Bump debounce generation for both AST indexing and diagnostics.
-        let ast_generation = if indexing_enabled {
-            let mut g = self.ast_index_generation.entry(uri.clone()).or_insert(0);
-            *g += 1;
-            Some(*g)
-        } else {
-            None
-        };
+        let document_index_queue = self.document_index_queue.clone();
         let diag_generation = if diagnostics_on_type {
             let mut g = self.diagnostics_generation.entry(uri.clone()).or_insert(0);
             *g += 1;
@@ -317,7 +320,6 @@ impl LanguageServer for MetalLanguageServer {
         };
 
         // Clone shared state for the single debounced background task.
-        let ast_gen_map = self.ast_index_generation.clone();
         let diag_gen_map = self.diagnostics_generation.clone();
         let provider = self.definition_provider.clone();
         let compiler = self.compiler.clone();
@@ -336,11 +338,9 @@ impl LanguageServer for MetalLanguageServer {
             tokio::time::sleep(Duration::from_millis(diagnostics_debounce_ms)).await;
 
             // Check both generations — bail out if a newer change arrived.
-            let ast_current =
-                ast_generation.is_some_and(|generation| ast_gen_map.get(&uri).is_some_and(|g| *g == generation));
             let diag_current =
                 diag_generation.is_some_and(|generation| diag_gen_map.get(&uri).is_some_and(|g| *g == generation));
-            if !ast_current && !diag_current {
+            if !provider.is_document_revision(&uri, ast_revision) || (!indexing_enabled && !diag_current) {
                 return;
             }
 
@@ -363,11 +363,6 @@ impl LanguageServer for MetalLanguageServer {
                 update_owner_links(&header_owners, &owner_headers, &path, headers);
             }
 
-            // AST indexing (if still current).
-            if ast_current {
-                provider.index_document(&uri, &text, &includes);
-            }
-
             // Diagnostics (if still current).
             if let Some(diag_generation) = diag_generation.filter(|_| diag_current) {
                 let diagnostics = compile_filtered_diagnostics_for_document(
@@ -383,15 +378,22 @@ impl LanguageServer for MetalLanguageServer {
                 .await;
 
                 // Re-check staleness after compilation.
-                let still_latest = diag_gen_map.get(&uri).is_some_and(|current| *current == diag_generation);
+                let still_latest = provider.is_document_revision(&uri, ast_revision)
+                    && diag_gen_map.get(&uri).is_some_and(|current| *current == diag_generation);
                 if still_latest {
-                    let result = AssertUnwindSafe(client.publish_diagnostics(uri, diagnostics, Some(version)))
+                    let result = AssertUnwindSafe(client.publish_diagnostics(uri.clone(), diagnostics, Some(version)))
                         .catch_unwind()
                         .await;
                     if result.is_err() {
                         warn!("publish_diagnostics panicked (client may have disconnected)");
                     }
                 }
+            }
+            if indexing_enabled && provider.is_document_revision(&uri, ast_revision) {
+                let _permit = document_index_queue.lock().await;
+                let _ =
+                    tokio::task::spawn_blocking(move || provider.index_revision(&uri, &text, &includes, ast_revision))
+                        .await;
             }
         });
     }
@@ -418,17 +420,25 @@ impl LanguageServer for MetalLanguageServer {
                 let headers = collect_included_headers(&path, &text, &includes);
                 update_owner_links(&self.header_owners, &self.owner_headers, &path, headers);
             }
+            let revision = provider.document_revision(&uri, &text);
             let file_path = uri.to_file_path().ok();
+            let document_index_queue = self.document_index_queue.clone();
             let client = self.client.clone();
             let fname = filename.clone();
             let allow_client_info_logs = settings.logging.level.allows_info();
             let indexing_enabled = settings.indexing.enable;
             tokio::spawn(async move {
                 if indexing_enabled {
-                    provider.index_document(&uri, &text, &includes);
-                    if let Some(path) = file_path {
-                        provider.index_workspace_file(&path, &includes);
-                    }
+                    let _permit = document_index_queue.lock().await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(revision) = revision {
+                            provider.index_revision(&uri, &text, &includes, revision);
+                        }
+                        if let Some(path) = file_path {
+                            provider.index_workspace_file(&path, &includes);
+                        }
+                    })
+                    .await;
                 }
                 if allow_client_info_logs {
                     let _ = AssertUnwindSafe(
@@ -446,22 +456,20 @@ impl LanguageServer for MetalLanguageServer {
         params: DidCloseTextDocumentParams,
     ) {
         let uri = params.text_document.uri;
-        let keep_workspace_diagnostics = self.settings_snapshot().await.diagnostics.scope.is_workspace();
+        self.definition_provider.evict(&uri);
+        self.document_store.close(&uri);
+        self.document_trees.remove(&uri);
+        self.symbol_provider.remove_file(&uri);
         if let Ok(path) = uri.to_file_path() {
             let cache_key = dunce::canonicalize(&path).unwrap_or(path);
             self.include_paths_cache.remove(&cache_key);
         }
-        self.document_store.close(&uri);
-        self.document_trees.remove(&uri);
-        self.symbol_provider.remove_file(&uri);
-        if keep_workspace_diagnostics {
+        if self.settings_snapshot().await.diagnostics.scope.is_workspace() {
             self.diagnostics_cache.remove(&uri);
             self.diagnostics_generation.remove(&uri);
         } else {
             self.clear_diagnostics(&uri).await;
         }
-        self.definition_provider.evict(&uri);
-        self.ast_index_generation.remove(&uri);
     }
 
     async fn completion(

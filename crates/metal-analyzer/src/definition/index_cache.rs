@@ -1,75 +1,154 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::SystemTime,
+};
 
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use crate::definition::AstIndex;
+use crate::{definition::AstIndex, vfs::normalized_path};
 
-const CACHE_SCHEMA_VERSION: u32 = if cfg!(windows) {
-    2
-} else {
-    1
-};
+const CACHE_SCHEMA_VERSION: u32 = 4;
+const STAMP_CACHE_MAX_ENTRIES: usize = 8192;
+static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STAMP_CACHE: LazyLock<DashMap<PathBuf, Option<InputStamp>>> = LazyLock::new(DashMap::new);
 
 #[derive(Debug, Serialize, Deserialize)]
-struct CachedAstIndex {
+struct CachedAstIndex<K, T> {
     schema_version: u32,
     source_file: String,
-    source_hash: String,
-    include_hash: String,
-    index: AstIndex,
+    key: K,
+    index: T,
 }
 
-pub(crate) fn load(
-    source_file: &Path,
-    source_hash: &str,
-    include_paths: &[String],
-) -> Option<AstIndex> {
-    let root = default_cache_dir();
-    load_from_root(&root, source_file, source_hash, include_paths)
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct InputStamp {
+    modified: SystemTime,
+    length: u64,
 }
 
-pub(crate) fn save(
-    source_file: &Path,
-    source_hash: &str,
-    include_paths: &[String],
-    index: &AstIndex,
-) {
-    let root = default_cache_dir();
-    save_to_root(&root, source_file, source_hash, include_paths, index);
+impl InputStamp {
+    fn read_uncached(path: &Path) -> Option<Self> {
+        path.metadata()
+            .ok()
+            .and_then(|metadata| Some(Self { modified: metadata.modified().ok()?, length: metadata.len() }))
+    }
+
+    fn read(path: &Path) -> Option<Self> {
+        if !WATCHER_ACTIVE.load(Ordering::Relaxed) {
+            return Self::read_uncached(path);
+        }
+        if let Some(cached) = STAMP_CACHE.get(path) {
+            return cached.value().clone();
+        }
+        let stamp = Self::read_uncached(path);
+        if STAMP_CACHE.len() >= STAMP_CACHE_MAX_ENTRIES {
+            STAMP_CACHE.clear();
+        }
+        STAMP_CACHE.insert(path.to_path_buf(), stamp.clone());
+        stamp
+    }
+
+    pub(crate) fn set_watcher_active(active: bool) {
+        WATCHER_ACTIVE.store(active, Ordering::Relaxed);
+        if !active {
+            STAMP_CACHE.clear();
+        }
+    }
+
+    pub(crate) fn invalidate(paths: &BTreeSet<PathBuf>) {
+        paths.iter().for_each(|path| {
+            STAMP_CACHE.remove(path);
+        });
+    }
+
+    pub(crate) fn clear_cache() {
+        STAMP_CACHE.clear();
+    }
 }
 
-fn load_from_root(
-    root: &Path,
-    source_file: &Path,
-    source_hash: &str,
-    include_paths: &[String],
-) -> Option<AstIndex> {
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct IndexKey {
+    pub(super) source_hash: String,
+    arguments_hash: String,
+    inputs: BTreeMap<PathBuf, Option<InputStamp>>,
+}
+
+impl IndexKey {
+    pub(super) fn new(source_hash: String, arguments: &[String], toolchain_signature: Option<&str>) -> Self {
+        let environment = (
+            toolchain_signature,
+            std::env::var("SDKROOT").ok(),
+            std::env::var("DEVELOPER_DIR").ok(),
+            std::env::var("TOOLCHAINS").ok(),
+            std::env::var("MACOSX_DEPLOYMENT_TARGET").ok(),
+            arguments,
+        );
+        Self {
+            source_hash,
+            arguments_hash: stable_hash_hex(&serde_json::to_string(&environment).unwrap_or_default()),
+            inputs: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn track(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for path in paths {
+            let path = normalized_path(&path);
+            self.inputs.entry(path.clone()).or_insert_with(|| InputStamp::read(&path));
+        }
+    }
+
+    pub(super) fn is_current(&self) -> bool {
+        self.inputs.iter().all(|(path, stamp)| InputStamp::read(path).as_ref() == stamp.as_ref())
+    }
+
+    pub(super) fn input_count(&self) -> usize {
+        self.inputs.len()
+    }
+
+    pub(super) fn was_stable_since(&self, started: SystemTime) -> bool {
+        self.inputs.values().flatten().all(|stamp| stamp.modified < started) && self.is_current()
+    }
+
+    pub(super) fn matches_hashes(&self, key: &Self) -> bool {
+        self.source_hash == key.source_hash && self.arguments_hash == key.arguments_hash
+    }
+
+    pub(super) fn matches(&self, key: &Self) -> bool {
+        self.matches_hashes(key) && self.is_current()
+    }
+}
+
+pub(super) fn load(source_file: &Path, key: &IndexKey) -> Option<(IndexKey, AstIndex)> {
+    load_from_root(&default_cache_dir(), source_file, key)
+}
+
+pub(super) fn save(source_file: &Path, key: &IndexKey, index: &AstIndex) {
+    save_to_root(&default_cache_dir(), source_file, key, index);
+}
+
+fn load_from_root(root: &Path, source_file: &Path, key: &IndexKey) -> Option<(IndexKey, AstIndex)> {
     let cache_file = cache_file_path(root, source_file);
     let content = std::fs::read_to_string(&cache_file).ok()?;
-    let payload = serde_json::from_str::<CachedAstIndex>(&content).ok()?;
-    let normalized_source_file = normalized_path_string(source_file);
-    let include_hash = include_paths_hash(include_paths);
-
+    let payload = serde_json::from_str::<CachedAstIndex<IndexKey, AstIndex>>(&content).ok()?;
     let valid = payload.schema_version == CACHE_SCHEMA_VERSION
-        && payload.source_file == normalized_source_file
-        && payload.source_hash == source_hash
-        && payload.include_hash == include_hash;
+        && payload.source_file == normalized_path_string(source_file)
+        && payload.key.matches(key);
     if !valid {
         return None;
     }
 
     debug!("[index-cache] hit {}", source_file.display());
-    Some(payload.index)
+    Some((payload.key, payload.index))
 }
 
-fn save_to_root(
-    root: &Path,
-    source_file: &Path,
-    source_hash: &str,
-    include_paths: &[String],
-    index: &AstIndex,
-) {
+fn save_to_root(root: &Path, source_file: &Path, key: &IndexKey, index: &AstIndex) {
     if std::fs::create_dir_all(root).is_err() {
         return;
     }
@@ -77,9 +156,8 @@ fn save_to_root(
     let payload = CachedAstIndex {
         schema_version: CACHE_SCHEMA_VERSION,
         source_file: normalized_path_string(source_file),
-        source_hash: source_hash.to_owned(),
-        include_hash: include_paths_hash(include_paths),
-        index: index.clone(),
+        key,
+        index,
     };
     let cache_file = cache_file_path(root, source_file);
     let Ok(json) = serde_json::to_string(&payload) else {
@@ -101,11 +179,6 @@ fn cache_file_path(
 ) -> PathBuf {
     let key = stable_hash_hex(&normalized_path_string(source_file));
     root.join(format!("{key}.json"))
-}
-
-fn include_paths_hash(include_paths: &[String]) -> String {
-    let serialized = include_paths.join("\n");
-    stable_hash_hex(&serialized)
 }
 
 fn stable_hash_hex(input: &str) -> String {

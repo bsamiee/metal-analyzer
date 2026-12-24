@@ -1,13 +1,18 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use dashmap::DashMap;
+use dashmap::{DashMap, mapref::entry::Entry};
 
 use crate::{
-    definition::{ast_index::AstIndex, ref_site::RefSite, symbol_def::SymbolDef, utils::is_system_header},
+    definition::{
+        ast_index::AstIndex, index_cache::IndexKey, ref_site::RefSite, symbol_def::SymbolDef, utils::is_system_header,
+    },
     vfs::FileId,
 };
 
@@ -19,10 +24,29 @@ use crate::{
 /// lookups use symbol *names* rather than IDs.
 pub struct ProjectIndex {
     files: DashMap<FileId, ProjectFileIndex>,
+    next_revision: AtomicU64,
 }
 
+#[derive(Default)]
 struct ProjectFileIndex {
-    index: Arc<AstIndex>,
+    workspace: Option<(IndexKey, Arc<AstIndex>)>,
+    document: Option<DocumentIndex>,
+}
+
+struct DocumentIndex {
+    revision: u64,
+    source_hash: String,
+    index: Option<(IndexKey, Arc<AstIndex>)>,
+}
+
+impl ProjectFileIndex {
+    fn index(&self) -> Option<&AstIndex> {
+        self.document
+            .as_ref()
+            .and_then(|document| document.index.as_ref())
+            .or(self.workspace.as_ref())
+            .map(|(_, index)| index.as_ref())
+    }
 }
 
 impl Default for ProjectIndex {
@@ -35,21 +59,114 @@ impl ProjectIndex {
     pub fn new() -> Self {
         Self {
             files: DashMap::new(),
+            next_revision: AtomicU64::new(0),
         }
     }
 
-    pub fn update_file(
+    pub(super) fn update_file(
         &self,
         path: PathBuf,
-        index: AstIndex,
+        key: IndexKey,
+        index: Arc<AstIndex>,
     ) {
-        let file_id = FileId::from_path(&path);
-        self.files.insert(
-            file_id,
-            ProjectFileIndex {
-                index: Arc::new(index),
-            },
-        );
+        self.files.entry(FileId::from_path(&path)).or_default().workspace = Some((key, index));
+    }
+
+    pub(super) fn begin_document(
+        &self,
+        file_id: FileId,
+        source_hash: String,
+    ) -> u64 {
+        let revision = self.next_revision.fetch_add(1, Ordering::Relaxed);
+        self.files.entry(file_id).or_default().document = Some(DocumentIndex {
+            revision,
+            source_hash,
+            index: None,
+        });
+        revision
+    }
+
+    pub(super) fn finish_document(
+        &self,
+        file_id: FileId,
+    ) {
+        if let Entry::Occupied(mut entry) = self.files.entry(file_id) {
+            if entry.get().workspace.is_some() {
+                entry.get_mut().document = None;
+            } else {
+                entry.remove();
+            }
+        }
+    }
+
+    pub(super) fn document_revision(
+        &self,
+        file_id: &FileId,
+        source_hash: &str,
+    ) -> Option<u64> {
+        let file = self.files.get(file_id)?;
+        let document = file.document.as_ref()?;
+        (document.source_hash == source_hash).then_some(document.revision)
+    }
+
+    pub(super) fn is_document_revision(
+        &self,
+        file_id: &FileId,
+        revision: u64,
+    ) -> bool {
+        self.files
+            .get(file_id)
+            .is_some_and(|file| file.document.as_ref().is_some_and(|document| document.revision == revision))
+    }
+
+    pub(super) fn cached_index(
+        &self,
+        file_id: &FileId,
+        key: &IndexKey,
+    ) -> Option<(IndexKey, Arc<AstIndex>)> {
+        let candidates: Vec<_> = {
+            let file = self.files.get(file_id)?;
+            [file.document.as_ref().and_then(|d| d.index.as_ref()), file.workspace.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|(cached_key, _)| cached_key.matches_hashes(key))
+                .map(|(cached_key, index)| (cached_key.clone(), Arc::clone(index)))
+                .collect()
+        };
+        candidates.into_iter().find(|(cached_key, _)| cached_key.is_current())
+    }
+
+    pub(super) fn document_index(
+        &self,
+        file_id: &FileId,
+    ) -> Option<Arc<AstIndex>> {
+        let candidate = {
+            let file = self.files.get(file_id)?;
+            let document = file.document.as_ref()?;
+            document
+                .index
+                .as_ref()
+                .or_else(|| file.workspace.as_ref().filter(|(key, _)| key.source_hash == document.source_hash))
+                .map(|(key, index)| (key.clone(), Arc::clone(index)))
+        };
+        candidate.filter(|(key, _)| key.is_current()).map(|(_, index)| index)
+    }
+
+    pub(super) fn update_document(
+        &self,
+        file_id: &FileId,
+        revision: u64,
+        key: IndexKey,
+        index: Arc<AstIndex>,
+    ) -> bool {
+        let Some(mut file) = self.files.get_mut(file_id) else {
+            return false;
+        };
+        let Some(document) = file.document.as_mut().filter(|document| document.revision == revision) else {
+            return false;
+        };
+        document.index = Some((key, index));
+        true
     }
 
     pub fn remove_file(
@@ -61,7 +178,7 @@ impl ProjectIndex {
     }
 
     pub fn file_count(&self) -> usize {
-        self.files.len()
+        self.files.iter().filter(|file| file.workspace.is_some()).count()
     }
 
     /// Find definitions by name across all indexed files.
@@ -72,23 +189,7 @@ impl ProjectIndex {
         &self,
         name: &str,
     ) -> Vec<SymbolDef> {
-        let mut results = Vec::new();
-        for entry in self.files.iter() {
-            if let Some(indices) = entry.value().index.name_to_defs.get(name) {
-                for &i in indices {
-                    let def = &entry.value().index.defs[i];
-                    if !def.file.is_empty() && def.line > 0 {
-                        results.push(def.clone());
-                    }
-                }
-            }
-        }
-        results.sort_by(|a, b| {
-            let a_sys = is_system_header(&a.file);
-            let b_sys = is_system_header(&b.file);
-            a_sys.cmp(&b_sys).then_with(|| b.is_definition.cmp(&a.is_definition))
-        });
-        results
+        self.find_definitions_where(name, |_| true)
     }
 
     /// Find definitions by name in a scoped subset of files.
@@ -97,18 +198,22 @@ impl ProjectIndex {
         name: &str,
         file_scope: &HashSet<FileId>,
     ) -> Vec<SymbolDef> {
+        self.find_definitions_where(name, |file_id| file_scope.contains(file_id))
+    }
+
+    fn find_definitions_where(
+        &self,
+        name: &str,
+        contains: impl Fn(&FileId) -> bool,
+    ) -> Vec<SymbolDef> {
         let mut results = Vec::new();
-        for entry in self.files.iter() {
-            if !file_scope.contains(entry.key()) {
-                continue;
-            }
-            if let Some(indices) = entry.value().index.name_to_defs.get(name) {
-                for &i in indices {
-                    let def = &entry.value().index.defs[i];
-                    if !def.file.is_empty() && def.line > 0 {
-                        results.push(def.clone());
-                    }
-                }
+        for file in self.files.iter().filter(|file| contains(file.key())) {
+            if let Some(index) = file.index()
+                && let Some(indices) = index.name_to_defs.get(name)
+            {
+                results.extend(
+                    indices.iter().map(|&i| &index.defs[i]).filter(|def| !def.file.is_empty() && def.line > 0).cloned(),
+                );
             }
         }
         results.sort_by(|a, b| {
@@ -126,10 +231,10 @@ impl ProjectIndex {
     ) -> Vec<RefSite> {
         let mut results = Vec::new();
         for entry in self.files.iter() {
-            for r in &entry.value().index.refs {
-                if r.target_name == name && !r.file.is_empty() && r.line > 0 {
-                    results.push(r.clone());
-                }
+            if let Some(index) = entry.index() {
+                results.extend(
+                    index.refs.iter().filter(|r| r.target_name == name && !r.file.is_empty() && r.line > 0).cloned(),
+                );
             }
         }
         results

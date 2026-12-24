@@ -22,7 +22,7 @@ use crate::{
         clang_nodes::Node,
         compiler::run_ast_dump,
         fallback_lookup::{ref_site_to_location, resolve_by_name, resolve_from_project_index},
-        index_cache,
+        index_cache::{self, IndexKey},
         indexer::build_index,
         perf::GotoDefPerf,
         precise_lookup::{resolve_local_template_parameter, resolve_precise, resolve_precise_def},
@@ -34,7 +34,10 @@ use crate::{
         utils::{def_to_location, is_system_header, paths_match},
     },
     ide::navigation::{IdeLocation, IdePosition, IdeRange, NavigationTarget},
-    metal::builtins::{BuiltinKind, lookup as lookup_builtin},
+    metal::{
+        builtins::{BuiltinKind, lookup as lookup_builtin},
+        compiler::MetalCompiler,
+    },
     syntax::{SyntaxTree, helpers},
     text_pos::utf16_column_of_byte_offset,
     vfs::FileId,
@@ -45,8 +48,8 @@ use crate::{
 /// Maintains a per-document cache of parsed AST indices so that repeated
 /// jumps within the same file are instant.
 pub struct DefinitionProvider {
-    cache: DashMap<FileId, (String, Arc<AstIndex>)>,
     build_locks: DashMap<FileId, Arc<std::sync::Mutex<()>>>,
+    compiler: Arc<MetalCompiler>,
     project_index: Arc<ProjectIndex>,
     project_graph: Arc<ProjectGraph>,
     project_graph_depth: AtomicUsize,
@@ -62,9 +65,13 @@ impl Default for DefinitionProvider {
 
 impl DefinitionProvider {
     pub fn new() -> Self {
+        Self::with_compiler(Arc::new(MetalCompiler::new()))
+    }
+
+    pub(crate) fn with_compiler(compiler: Arc<MetalCompiler>) -> Self {
         Self {
-            cache: DashMap::new(),
             build_locks: DashMap::new(),
+            compiler,
             project_index: Arc::new(ProjectIndex::new()),
             project_graph: Arc::new(ProjectGraph::new()),
             project_graph_depth: AtomicUsize::new(3),
@@ -103,7 +110,39 @@ impl DefinitionProvider {
             Ok(u) => u,
             Err(_) => return false,
         };
-        self.load_or_build_index(&uri, &source, include_paths, &|| false).is_some()
+        let file_id = FileId::from_url(&uri);
+        self.with_build_lock(&file_id, || {
+            let (index, _, key) = self.load_index(&uri, &source, include_paths, &|| false)?;
+            if let Some(key) = key {
+                self.project_index.update_file(path.to_path_buf(), key, index);
+            }
+            Some(())
+        })
+        .is_some()
+    }
+
+    pub fn begin_document(
+        &self,
+        uri: &Url,
+        source: &str,
+    ) -> u64 {
+        self.project_index.begin_document(FileId::from_url(uri), content_hash(source))
+    }
+
+    pub fn document_revision(
+        &self,
+        uri: &Url,
+        source: &str,
+    ) -> Option<u64> {
+        self.project_index.document_revision(&FileId::from_url(uri), &content_hash(source))
+    }
+
+    pub fn is_document_revision(
+        &self,
+        uri: &Url,
+        revision: u64,
+    ) -> bool {
+        self.project_index.is_document_revision(&FileId::from_url(uri), revision)
     }
 
     pub fn index_document(
@@ -112,36 +151,32 @@ impl DefinitionProvider {
         source: &str,
         include_paths: &[String],
     ) {
-        if let Some((_, load_source)) = self.load_or_build_index(uri, source, include_paths, &|| false) {
-            match load_source {
-                IndexLoadSource::Memory => {
-                    debug!("Pre-indexing AST memory hit for {uri}");
-                },
-                IndexLoadSource::Disk => {
-                    debug!("Pre-indexing AST cache hit for {uri}");
-                },
-                IndexLoadSource::AstDump => {
-                    debug!("Pre-indexing AST built via dump for {uri}");
-                },
-            }
-        }
+        let revision = self.begin_document(uri, source);
+        self.index_revision(uri, source, include_paths, revision);
+    }
+
+    pub(crate) fn index_revision(
+        &self,
+        uri: &Url,
+        source: &str,
+        include_paths: &[String],
+        revision: u64,
+    ) -> bool {
+        self.load_document_index(uri, source, include_paths, Some(revision), &|| false).is_some()
     }
 
     pub fn evict(
         &self,
         uri: &Url,
     ) {
-        let file_id = FileId::from_url(uri);
-        self.cache.remove(&file_id);
-        self.build_locks.remove(&file_id);
+        self.project_index.finish_document(FileId::from_url(uri));
     }
 
     pub fn get_cached_index(
         &self,
         uri: &Url,
     ) -> Option<Arc<AstIndex>> {
-        let file_id = FileId::from_url(uri);
-        self.cache.get(&file_id).map(|entry| Arc::clone(&entry.1))
+        self.project_index.document_index(&FileId::from_url(uri))
     }
 
     pub fn provide(
@@ -535,13 +570,12 @@ impl DefinitionProvider {
             return None;
         }
 
-        let file_id = FileId::from_url(uri);
-        let hash = content_hash(source);
-        if let Some(entry) = self.cache.get(&file_id).filter(|e| e.0 == hash) {
-            let index = &entry.1;
+        if self.document_revision(uri, source).is_some()
+            && let Some(index) = self.get_cached_index(uri)
+        {
             let source_file = uri.to_file_path().ok().map(|p| p.display().to_string()).unwrap_or_default();
 
-            if let Some(def) = resolve_precise_def(index, &source_file, position, &word)
+            if let Some(def) = resolve_precise_def(&index, &source_file, position, &word)
                 && is_system_header(&def.file)
             {
                 return None;
@@ -580,69 +614,81 @@ impl DefinitionProvider {
         include_paths: &[String],
         is_cancelled: &dyn Fn() -> bool,
     ) -> Option<(Arc<AstIndex>, IndexLoadSource)> {
+        let revision = self.document_revision(uri, source);
+        self.load_document_index(uri, source, include_paths, revision, is_cancelled)
+    }
+
+    fn load_document_index(
+        &self,
+        uri: &Url,
+        source: &str,
+        include_paths: &[String],
+        revision: Option<u64>,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Option<(Arc<AstIndex>, IndexLoadSource)> {
+        let file_id = FileId::from_url(uri);
+        let cancelled = || {
+            is_cancelled()
+                || revision.is_some_and(|revision| !self.project_index.is_document_revision(&file_id, revision))
+        };
+        if cancelled() {
+            return None;
+        }
+        self.with_build_lock(&file_id, || {
+            let (index, origin, key) = self.load_index(uri, source, include_paths, &cancelled)?;
+            if cancelled() {
+                return None;
+            }
+            if let Some((revision, key)) = revision.zip(key)
+                && !self.project_index.update_document(&file_id, revision, key, Arc::clone(&index))
+            {
+                return None;
+            }
+            Some((index, origin))
+        })
+    }
+
+    fn load_index(
+        &self,
+        uri: &Url,
+        source: &str,
+        include_paths: &[String],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Option<(Arc<AstIndex>, IndexLoadSource, Option<IndexKey>)> {
+        if is_cancelled() {
+            return None;
+        }
+
         let file_id = FileId::from_url(uri);
         let source_path = uri.to_file_path().ok();
         if let Some(path) = source_path.as_ref() {
             self.project_graph.update_file(path, source, include_paths);
         }
-        let hash = content_hash(source);
-        if let Some(entry) = self.cache.get(&file_id).filter(|e| e.0 == hash) {
-            debug!("[goto-def] using in-memory AST index ({} defs, {} refs)", entry.1.defs.len(), entry.1.refs.len(),);
-            return Some((Arc::clone(&entry.1), IndexLoadSource::Memory));
+
+        let inputs = self.compiler.compiler_inputs(uri.as_str(), include_paths);
+        let mut key = IndexKey::new(content_hash(source), &inputs.arguments, inputs.toolchain_signature.as_deref());
+        if let Some((matched_key, index)) = self.project_index.cached_index(&file_id, &key) {
+            return Some((index, IndexLoadSource::Memory, Some(matched_key)));
         }
-
-        let build_lock = self.build_lock(&file_id);
-        let _build_guard = build_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        // A newer goto-definition request arrived while we waited for the lock.
-        if is_cancelled() {
-            debug!("[goto-def] cancelled while waiting for build lock");
-            return None;
-        }
-
-        if let Some(entry) = self.cache.get(&file_id).filter(|e| e.0 == hash) {
-            debug!(
-                "[goto-def] using in-memory AST index after wait ({} defs, {} refs)",
-                entry.1.defs.len(),
-                entry.1.refs.len(),
-            );
-            return Some((Arc::clone(&entry.1), IndexLoadSource::Memory));
-        }
-
         if let Some(path) = source_path.as_ref()
-            && let Some(index) = index_cache::load(path, &hash, include_paths)
+            && let Some((matched_key, index)) = index_cache::load(path, &key)
         {
-            debug!("[goto-def] disk AST index cache hit for {}", path.display());
-            self.project_index.update_file(path.clone(), index.clone());
-            let idx = Arc::new(index);
-            self.cache.insert(file_id.clone(), (hash, Arc::clone(&idx)));
-            return Some((idx, IndexLoadSource::Disk));
+            return (!is_cancelled()).then(|| (Arc::new(index), IndexLoadSource::Disk, Some(matched_key)));
         }
 
-        // Check cancellation before the expensive AST dump.
         if is_cancelled() {
-            debug!("[goto-def] cancelled before AST dump");
             return None;
         }
-
-        debug!("[goto-def] AST cache miss, running AST dump for {uri}");
-        let index = self.run_and_build_index(uri, source, include_paths)?;
-        if let Some(path) = source_path {
-            index_cache::save(&path, &hash, include_paths, &index);
-            self.project_index.update_file(path, index.clone());
+        key.track(inputs.files.iter().cloned());
+        let started = std::time::SystemTime::now();
+        let (ast_json, tmp_files, dependencies) = run_ast_dump(source, uri, &inputs)?;
+        if is_cancelled() {
+            return None;
         }
-        let idx = Arc::new(index);
-        self.cache.insert(file_id, (hash, Arc::clone(&idx)));
-        Some((idx, IndexLoadSource::AstDump))
-    }
-
-    fn run_and_build_index(
-        &self,
-        uri: &Url,
-        source: &str,
-        include_paths: &[String],
-    ) -> Option<AstIndex> {
-        let (ast_json, tmp_files) = run_ast_dump(source, uri, include_paths)?;
+        let key = dependencies.and_then(|dependencies| {
+            key.track(dependencies);
+            key.was_stable_since(started).then_some(key)
+        });
 
         let root: Node = match parse_ast_json(&ast_json) {
             Ok(v) => v,
@@ -652,15 +698,33 @@ impl DefinitionProvider {
             },
         };
 
-        let source_path = uri.to_file_path().ok().map(|p| p.display().to_string());
-        Some(build_index(&root, &tmp_files, source_path.as_deref()))
+        drop(ast_json);
+        if is_cancelled() {
+            return None;
+        }
+        let source_name = source_path.as_ref().map(|path| path.to_string_lossy());
+        let index = build_index(&root, &tmp_files, source_name.as_deref());
+        if let Some((path, key)) = source_path.as_deref().zip(key.as_ref()) {
+            index_cache::save(path, key, &index);
+        }
+        debug!("[index-cache] indexed {uri} with {} tracked inputs", key.as_ref().map_or(0, IndexKey::input_count));
+        Some((Arc::new(index), IndexLoadSource::AstDump, key))
     }
 
-    fn build_lock(
+    fn with_build_lock<T>(
         &self,
         file_id: &FileId,
-    ) -> Arc<std::sync::Mutex<()>> {
-        self.build_locks.entry(file_id.clone()).or_insert_with(|| Arc::new(std::sync::Mutex::new(()))).clone()
+        load: impl FnOnce() -> T,
+    ) -> T {
+        let lock =
+            self.build_locks.entry(file_id.clone()).or_insert_with(|| Arc::new(std::sync::Mutex::new(()))).clone();
+        let result = {
+            let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            load()
+        };
+        drop(lock);
+        self.build_locks.remove_if(file_id, |_, lock| Arc::strong_count(lock) == 1);
+        result
     }
 }
 

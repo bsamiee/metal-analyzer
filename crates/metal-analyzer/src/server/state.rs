@@ -5,7 +5,7 @@ use std::{
 };
 
 use dashmap::DashMap;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tower_lsp::{
     Client,
     lsp_types::{Diagnostic, Url, WorkspaceFolder},
@@ -70,11 +70,7 @@ pub struct MetalLanguageServer {
     /// can be abandoned early instead of blocking newer jumps.
     pub(crate) goto_def_generation: Arc<AtomicU64>,
 
-    /// Debounce generation counter for background AST indexing on edits.
-    ///
-    /// We bump the counter on every `did_change` and only run the expensive
-    /// AST dump for the latest generation after a short idle delay.
-    pub(crate) ast_index_generation: Arc<DashMap<Url, u64>>,
+    pub(crate) document_index_queue: Arc<Mutex<()>>,
 
     /// Memoized include-path lists per source file path.
     ///
@@ -103,7 +99,7 @@ impl MetalLanguageServer {
         let compiler = Arc::new(MetalCompiler::new());
         let completion_provider = Arc::new(CompletionProvider::new());
         let symbol_provider = Arc::new(SymbolProvider::new());
-        let definition_provider = Arc::new(DefinitionProvider::new());
+        let definition_provider = Arc::new(DefinitionProvider::with_compiler(compiler.clone()));
         let hover_provider =
             Arc::new(HoverProvider::new(Arc::clone(&symbol_provider), Arc::clone(&definition_provider)));
         let semantic_token_provider = Arc::new(SemanticTokenProvider::new(Arc::clone(&definition_provider)));
@@ -111,7 +107,7 @@ impl MetalLanguageServer {
         let diagnostics_generation = Arc::new(DashMap::new());
         let header_owners = Arc::new(DashMap::new());
         let owner_headers = Arc::new(DashMap::new());
-        let ast_index_generation = Arc::new(DashMap::new());
+        let document_index_queue = Arc::new(Mutex::new(()));
         let include_paths_cache = Arc::new(DashMap::new());
         let goto_def_generation = Arc::new(AtomicU64::new(0));
         let workspace_generation = Arc::new(AtomicU64::new(0));
@@ -133,7 +129,7 @@ impl MetalLanguageServer {
             header_owners,
             owner_headers,
             goto_def_generation,
-            ast_index_generation,
+            document_index_queue,
             include_paths_cache,
             workspace_generation,
             settings,

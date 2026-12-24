@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
 
 use tower_lsp::lsp_types::Url;
 use tracing::{debug, warn};
@@ -15,8 +15,8 @@ pub(crate) fn ast_dump_counter() -> u64 {
 pub(crate) fn run_ast_dump(
     source: &str,
     uri: &Url,
-    include_paths: &[String],
-) -> Option<(String, Vec<String>)> {
+    inputs: &crate::metal::compiler::CompilerInputs,
+) -> Option<(String, Vec<String>, Option<Vec<PathBuf>>)> {
     let tmp_dir = crate::vfs::temp_dir().join(format!("metal-analyzer-def-{}", std::process::id()));
     if std::fs::create_dir_all(&tmp_dir).is_err() {
         warn!("Failed to create temp dir for AST dump");
@@ -26,17 +26,8 @@ pub(crate) fn run_ast_dump(
     let compilation_id = NEXT_AST_DUMP_ID.fetch_add(1, Ordering::Relaxed);
     let src_file = tmp_dir.join(format!("shader-{compilation_id}.metal"));
 
-    let content = if let Ok(original_path) = uri.to_file_path() {
-        if let Some(parent) = original_path.parent() {
-            rewrite_includes(source, parent, include_paths)
-        } else {
-            source.to_string()
-        }
-    } else {
-        source.to_string()
-    };
-
-    if std::fs::write(&src_file, content).is_err() {
+    let dep_file = src_file.with_extension("d");
+    if std::fs::write(&src_file, inputs.prepare_source(source).as_bytes()).is_err() {
         warn!("Failed to write temp file for AST dump");
         let _ = std::fs::remove_dir(&tmp_dir);
         return None;
@@ -47,37 +38,14 @@ pub(crate) fn run_ast_dump(
         "-ast-dump=json".to_string(),
         "-fsyntax-only".to_string(),
         "-fno-color-diagnostics".to_string(),
+        "-Wno-unneeded-internal-declaration".to_string(),
+        "-MMD".to_string(),
+        "-MP".to_string(),
+        "-MF".to_string(),
+        dep_file.display().to_string(),
         src_file.display().to_string(),
     ];
-
-    let mut seen_includes = std::collections::HashSet::with_capacity(include_paths.len() + 16);
-
-    for path in include_paths {
-        if seen_includes.insert(path.clone()) {
-            if let Some(framework_root) = path.strip_prefix(crate::metal::compiler::FRAMEWORK_DIR_PREFIX) {
-                args.push("-F".to_string());
-                args.push(framework_root.to_string());
-            } else {
-                args.push("-I".to_string());
-                args.push(path.clone());
-            }
-        }
-    }
-
-    if let Ok(file_path) = uri.to_file_path() {
-        let mut directory = file_path.parent();
-        while let Some(dir) = directory {
-            let path_string = dir.display().to_string();
-            if seen_includes.insert(path_string.clone()) {
-                args.push("-I".to_string());
-                args.push(path_string);
-            }
-            directory = dir.parent();
-            if directory.is_none_or(|parent| parent == dir) {
-                break;
-            }
-        }
-    }
+    args.extend_from_slice(&inputs.arguments);
 
     debug!("AST dump: metal {}", args.join(" "));
 
@@ -99,6 +67,10 @@ pub(crate) fn run_ast_dump(
         tmp_files.push(canonical);
     }
 
+    let dependencies = std::fs::read_to_string(&dep_file).ok().map(|rules| {
+        rules.lines().skip(1).filter_map(|line| line.strip_suffix(':')).map(make_path).collect()
+    });
+    let _ = std::fs::remove_file(&dep_file);
     let _ = std::fs::remove_file(&src_file);
     let _ = std::fs::remove_dir(&tmp_dir);
 
@@ -120,10 +92,10 @@ pub(crate) fn run_ast_dump(
 
     debug!("[ast-dump] produced {} bytes of JSON for {uri}", stdout.len());
 
-    Some((stdout, tmp_files))
+    Some((stdout, tmp_files, dependencies))
 }
 
-fn rewrite_includes(
+pub(crate) fn rewrite_includes(
     source: &str,
     base_dir: &std::path::Path,
     include_paths: &[String],
@@ -175,6 +147,21 @@ fn resolve_quoted_include(
         }
     }
     None
+}
+
+// Clang's -MP writes one phony rule per dependency. Decode Make escaping
+// without splitting the path on whitespace or interpreting drive colons.
+fn make_path(rule: &str) -> PathBuf {
+    let mut name = String::with_capacity(rule.len());
+    let mut chars = rule.chars().peekable();
+    while let Some(ch) = chars.next() {
+        name.push(match (ch, chars.peek()) {
+            ('\\', Some(' ' | '\t' | '#')) | ('$', Some('$')) => chars.next().unwrap_or(ch),
+            _ => ch,
+        });
+    }
+    let path = Path::new(&name);
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[cfg(test)]

@@ -324,6 +324,7 @@ pub struct MetalCompiler {
     extra_include_paths: RwLock<Vec<PathBuf>>,
     /// Extra compiler flags forwarded verbatim (e.g. `-std=metal3.1`, `-DFOO`).
     extra_flags: RwLock<Vec<String>>,
+    workspace_roots: RwLock<Vec<PathBuf>>,
     /// Platform context used to resolve implicit compiler defines.
     platform: RwLock<CompilerPlatform>,
     /// Serializes first-time include discovery so startup races don't trigger
@@ -333,6 +334,23 @@ pub struct MetalCompiler {
     ///
     /// Used to detect toolchain upgrades while the language server is running.
     toolchain_signature: RwLock<Option<String>>,
+}
+
+/// Arguments shared by diagnostics and the semantic index for one translation unit.
+pub(crate) struct CompilerInputs {
+    pub(crate) arguments: Vec<String>,
+    pub(crate) files: BTreeSet<PathBuf>,
+    pub(crate) toolchain_signature: Option<String>,
+    source_dir: Option<PathBuf>,
+    include_paths: Vec<String>,
+}
+
+impl CompilerInputs {
+    pub(crate) fn prepare_source<'a>(&self, source: &'a str) -> std::borrow::Cow<'a, str> {
+        self.source_dir.as_deref().map_or(std::borrow::Cow::Borrowed(source), |directory| {
+            std::borrow::Cow::Owned(crate::definition::compiler::rewrite_includes(source, directory, &self.include_paths))
+        })
+    }
 }
 
 impl Default for MetalCompiler {
@@ -360,6 +378,7 @@ impl MetalCompiler {
             system_include_paths: RwLock::new(Vec::new()),
             extra_include_paths: RwLock::new(Vec::new()),
             extra_flags: RwLock::new(Vec::new()),
+            workspace_roots: RwLock::new(Vec::new()),
             platform: RwLock::new(CompilerPlatform::Macos),
             include_discovery_lock: tokio::sync::Mutex::new(()),
             toolchain_signature: RwLock::new(None),
@@ -588,6 +607,67 @@ impl MetalCompiler {
         self.add_include_paths(paths);
     }
 
+    pub(crate) fn set_workspace_roots(&self, roots: Vec<PathBuf>) {
+        if let Ok(mut workspace_roots) = self.workspace_roots.write() {
+            *workspace_roots = roots;
+        }
+    }
+
+    pub(crate) fn compiler_inputs(&self, uri: &str, include_paths: &[String]) -> CompilerInputs {
+        let source = file_path_from_uri(uri);
+        let directory = source.as_deref().and_then(Path::parent);
+        let roots = self.workspace_roots.read().map(|roots| roots.clone()).unwrap_or_default();
+        let root = directory.and_then(|directory| {
+            roots.iter().filter(|root| directory.starts_with(root)).max_by_key(|root| root.components().count())
+        });
+        let resolve = |path: &str| {
+            root.map_or_else(|| PathBuf::from(path), |root| root.join(path))
+        };
+        let (_, mut flags) = self.resolve_effective_flags();
+
+        let mut files = BTreeSet::new();
+        let mut config_path = false;
+        for flag in &mut flags {
+            if std::mem::take(&mut config_path) {
+                let path = resolve(flag);
+                *flag = path.to_string_lossy().into_owned();
+                files.insert(path);
+            } else if flag == "--config" {
+                config_path = true;
+            } else if let Some(value) = flag.strip_prefix("--config=") {
+                let path = resolve(value);
+                *flag = format!("--config={}", path.display());
+                files.insert(path);
+            }
+        }
+
+        let mut arguments = Vec::new();
+        if let Some(directory) = directory {
+            arguments.extend(["-iquote".to_owned(), directory.to_string_lossy().into_owned()]);
+        }
+        let mut seen = HashSet::new();
+        let mut resolved_paths = Vec::new();
+        for raw in include_paths.iter().cloned().chain(self.get_include_paths().into_iter().map(|path| path.to_string_lossy().into_owned())) {
+            let (option, path) = raw.strip_prefix(FRAMEWORK_DIR_PREFIX).map_or(("-I", raw.as_str()), |path| ("-F", path));
+            let path = resolve(path);
+            if seen.insert((option, path.clone())) {
+                arguments.extend([option.to_owned(), path.to_string_lossy().into_owned()]);
+                resolved_paths.push(match option {
+                    "-F" => format!("{FRAMEWORK_DIR_PREFIX}{}", path.display()),
+                    _ => path.to_string_lossy().into_owned(),
+                });
+            }
+        }
+        arguments.extend(flags);
+        CompilerInputs {
+            arguments,
+            files,
+            toolchain_signature: self.cached_toolchain_signature(),
+            source_dir: directory.map(Path::to_path_buf),
+            include_paths: resolved_paths,
+        }
+    }
+
     // ── Compilation ──────────────────────────────────────────────────────
 
     /// Compile the given Metal source text and return parsed diagnostics.
@@ -628,7 +708,8 @@ impl MetalCompiler {
         let temp_file = self.temp_dir.join(format!("shader-{compilation_id}.metal"));
         let air_file = self.temp_dir.join(format!("shader-{compilation_id}.air"));
 
-        if let Err(e) = tokio::fs::write(&temp_file, source).await {
+        let inputs = self.compiler_inputs(uri, include_paths);
+        if let Err(e) = tokio::fs::write(&temp_file, inputs.prepare_source(source).as_bytes()).await {
             error!("Failed to write temporary shader file: {}", e);
             return vec![MetalDiagnostic {
                 file: file_display_from_uri(uri),
@@ -648,21 +729,7 @@ impl MetalCompiler {
             "-Wno-unneeded-internal-declaration".to_string(),
         ];
 
-        let merged_include_paths = self.collect_include_paths(uri, include_paths);
-        for p in &merged_include_paths {
-            if let Some(framework_root) = p.strip_prefix(FRAMEWORK_DIR_PREFIX) {
-                args.push("-F".to_string());
-                args.push(framework_root.to_string());
-            } else {
-                args.push("-I".to_string());
-                args.push(p.clone());
-            }
-        }
-
-        // ── Effective flags ──────────────────────────────────────────────
-        let (platform, effective_flags) = self.resolve_effective_flags();
-        debug!("Resolved compiler flags (platform={}): {:?}", platform.as_setting_value(), effective_flags);
-        args.extend(effective_flags);
+        args.extend(inputs.arguments);
 
         debug!("Running: metal {}", args.join(" "));
 
@@ -784,28 +851,6 @@ impl MetalCompiler {
         let mut result: Vec<String> = unique.into_iter().collect();
         result.reverse();
         result
-    }
-
-    fn collect_include_paths(
-        &self,
-        _uri: &str,
-        include_paths: &[String],
-    ) -> Vec<String> {
-        let mut merged = BTreeSet::new();
-
-        // Callers already provide ancestor paths (via compute_include_paths or
-        // include_paths_from_uri) and system paths, so we only need to merge
-        // with extra_include_paths registered via configuration.
-        for p in include_paths {
-            merged.insert(p.clone());
-        }
-        if let Ok(guard) = self.extra_include_paths.read() {
-            for p in guard.iter() {
-                merged.insert(p.display().to_string());
-            }
-        }
-
-        merged.into_iter().collect()
     }
 
     fn resolve_effective_flags(&self) -> (CompilerPlatform, Vec<String>) {
