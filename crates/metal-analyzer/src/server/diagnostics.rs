@@ -5,7 +5,7 @@ use std::{
     sync::atomic::Ordering,
 };
 
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt};
 
 use dashmap::DashMap;
 use tower_lsp::lsp_types::{
@@ -199,6 +199,55 @@ impl BackgroundHandle {
         if workspace_diagnostics_enabled {
             self.run_workspace_diagnostics(&settings, &metal_files).await;
         }
+    }
+
+    pub(crate) async fn refresh_dependents(&self, affected: Vec<(PathBuf, bool)>) {
+        let settings = self.settings.read().await.clone();
+        let concurrency = settings.indexing.concurrency.max(1);
+        futures::stream::iter(affected)
+            .for_each_concurrent(concurrency, |(path, was_indexed)| {
+                let settings = settings.clone();
+                async move {
+                    let Ok(uri) = Url::from_file_path(&path) else {
+                        return;
+                    };
+                    let open = self.document_store.get(&uri);
+                    let includes = compute_include_paths_for(&path, &self.workspace_roots, &self.compiler);
+                    if let Some(document) = open.as_ref()
+                        && (settings.diagnostics.on_save || settings.diagnostics.on_type || settings.diagnostics.scope.is_workspace())
+                    {
+                        let generation = next_diagnostic_generation(&self.diagnostics_generation, &uri);
+                        let diagnostics = self.compiler.compile_with_include_paths(&document.text, uri.as_str(), &includes).await;
+                        if is_latest_diagnostic_generation(&self.diagnostics_generation, &uri, generation)
+                            && self.document_store.get(&uri).is_some_and(|current| current.version == document.version)
+                        {
+                            self.client.publish_diagnostics(
+                                uri.clone(),
+                                filter_target_diagnostics(diagnostics, Some(&path), false),
+                                Some(document.version),
+                            ).await;
+                        }
+                    }
+                    if settings.indexing.enable {
+                        let provider = self.definition_provider.clone();
+                        let header_owners = self.header_owners.clone();
+                        let owner_headers = self.owner_headers.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Some(document) = open
+                                && let Some(revision) = provider.document_revision(&uri, &document.text)
+                            {
+                                let headers = collect_included_headers(&path, &document.text, &includes);
+                                update_owner_links(&header_owners, &owner_headers, &path, headers);
+                                provider.index_revision(&uri, &document.text, &includes, revision);
+                            }
+                            if was_indexed {
+                                provider.index_workspace_file(&path, &includes);
+                            }
+                        }).await;
+                    }
+                }
+            })
+            .await;
     }
 
     async fn run_workspace_indexing(

@@ -711,6 +711,13 @@ impl DefinitionProvider {
         Some((Arc::new(index), IndexLoadSource::AstDump, key))
     }
 
+    pub(crate) fn invalidate_dependents(
+        &self,
+        changed: &std::collections::BTreeSet<std::path::PathBuf>,
+    ) -> Vec<(std::path::PathBuf, bool)> {
+        self.project_index.invalidate_dependents(changed)
+    }
+
     fn with_build_lock<T>(
         &self,
         file_id: &FileId,

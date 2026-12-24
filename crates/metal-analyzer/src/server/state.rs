@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
     path::PathBuf,
-    sync::{Arc, atomic::AtomicU64},
+    sync::{Arc, atomic::{AtomicBool, AtomicU64}},
 };
 
 use dashmap::DashMap;
@@ -48,6 +48,7 @@ pub struct MetalLanguageServer {
 
     /// Workspace root folders, populated during `initialize`.
     pub(crate) workspace_roots: RwLock<Vec<WorkspaceFolder>>,
+    pub(crate) watch_compiler_inputs: AtomicBool,
 
     /// Per-document diagnostics cache so we can clear them on close.
     pub(crate) diagnostics_cache: DashMap<Url, Vec<Diagnostic>>,
@@ -124,6 +125,7 @@ impl MetalLanguageServer {
             symbol_provider,
             document_trees,
             workspace_roots: RwLock::new(Vec::new()),
+            watch_compiler_inputs: AtomicBool::new(false),
             diagnostics_cache: DashMap::new(),
             diagnostics_generation,
             header_owners,

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -11,7 +11,7 @@ use dashmap::{DashMap, mapref::entry::Entry};
 
 use crate::{
     definition::{
-        ast_index::AstIndex, index_cache::IndexKey, ref_site::RefSite, symbol_def::SymbolDef, utils::is_system_header,
+        ast_index::AstIndex, index_cache::{IndexKey, InputStamp}, ref_site::RefSite, symbol_def::SymbolDef, utils::is_system_header,
     },
     vfs::FileId,
 };
@@ -150,6 +150,45 @@ impl ProjectIndex {
                 .map(|(key, index)| (key.clone(), Arc::clone(index)))
         };
         candidate.filter(|(key, _)| key.is_current()).map(|(_, index)| index)
+    }
+
+    pub(super) fn invalidate_dependents(&self, changed: &BTreeSet<PathBuf>) -> Vec<(PathBuf, bool)> {
+        InputStamp::invalidate(changed);
+        let uses_changed = |(key, _): &(IndexKey, Arc<AstIndex>)| changed.iter().any(|path| key.uses(path));
+        // Collect candidate keys under read guards, then stat outside all DashMap locks.
+        let candidates: Vec<_> = self
+            .files
+            .iter()
+            .filter_map(|file| {
+                let workspace = file.workspace.as_ref().filter(|entry| uses_changed(entry)).map(|(key, _)| key.clone());
+                let document = file
+                    .document
+                    .as_ref()
+                    .and_then(|doc| doc.index.as_ref())
+                    .filter(|entry| uses_changed(entry))
+                    .map(|(key, _)| key.clone());
+                (workspace.is_some() || document.is_some()).then(|| (file.key().clone(), workspace, document))
+            })
+            .collect();
+        candidates
+            .into_iter()
+            .filter_map(|(file_id, workspace_key, document_key)| {
+                let workspace = workspace_key.is_some_and(|key| !key.is_current());
+                let document = document_key.is_some_and(|key| !key.is_current());
+                if !workspace && !document {
+                    return None;
+                }
+                let mut file = self.files.get_mut(&file_id)?;
+                if workspace {
+                    file.workspace = None;
+                }
+                if let Some(doc) = file.document.as_mut() {
+                    doc.revision = self.next_revision.fetch_add(1, Ordering::Relaxed);
+                    doc.index = None;
+                }
+                Some((PathBuf::from(file_id.as_str()), workspace))
+            })
+            .collect()
     }
 
     pub(super) fn update_document(

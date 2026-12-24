@@ -1,4 +1,4 @@
-use std::{panic::AssertUnwindSafe, sync::atomic::Ordering, time::Duration};
+use std::{collections::BTreeSet, panic::AssertUnwindSafe, sync::atomic::Ordering, time::Duration};
 
 use futures::FutureExt;
 use tower_lsp::{LanguageServer, jsonrpc::Result, lsp_types::*};
@@ -12,7 +12,7 @@ use crate::{
     server::{
         diagnostics::{compile_filtered_diagnostics_for_document, compute_include_paths_for_uri_cached},
         formatting::{FormattingError, format_document},
-        header_owners::{collect_included_headers, update_owner_links},
+        header_owners::{collect_included_headers, normalize_path, update_owner_links},
         settings::ServerSettings,
         state::MetalLanguageServer,
     },
@@ -20,6 +20,19 @@ use crate::{
 };
 
 const CLIENT_NOTIFICATION_PREFIX: &str = "metal-analyzer:";
+
+impl MetalLanguageServer {
+    async fn refresh_compiler_inputs(&self, changed: BTreeSet<std::path::PathBuf>) {
+        let provider = self.definition_provider.clone();
+        let affected = tokio::task::spawn_blocking(move || provider.invalidate_dependents(&changed))
+            .await
+            .unwrap_or_default();
+        if !affected.is_empty() {
+            let handle = self.clone_for_background().await;
+            tokio::spawn(async move { handle.refresh_dependents(affected).await });
+        }
+    }
+}
 
 #[tower_lsp::async_trait]
 impl LanguageServer for MetalLanguageServer {
@@ -42,6 +55,13 @@ impl LanguageServer for MetalLanguageServer {
         }
         self.compiler.set_workspace_roots(
             self.workspace_roots.read().await.iter().filter_map(|folder| folder.uri.to_file_path().ok()).collect(),
+        );
+        self.watch_compiler_inputs.store(
+            params.capabilities.workspace
+                .and_then(|workspace| workspace.did_change_watched_files)
+                .and_then(|watch| watch.dynamic_registration)
+                .unwrap_or_default(),
+            Ordering::Relaxed,
         );
         self.workspace_generation.fetch_add(1, Ordering::Relaxed);
         self.include_paths_cache.clear();
@@ -95,6 +115,26 @@ impl LanguageServer for MetalLanguageServer {
         _: InitializedParams,
     ) {
         info!("metal-analyzer initialized");
+
+        if self.watch_compiler_inputs.load(Ordering::Relaxed) {
+            let options = DidChangeWatchedFilesRegistrationOptions {
+                watchers: vec![FileSystemWatcher {
+                    glob_pattern: GlobPattern::String("**/*.{h,hh,hpp,hxx,inc,inl,ipp,tpp,cfg}".to_owned()),
+                    kind: None,
+                }],
+            };
+            match self.client.register_capability(vec![Registration {
+                id: "metal-analyzer.compiler-inputs".to_owned(),
+                method: "workspace/didChangeWatchedFiles".to_owned(),
+                register_options: serde_json::to_value(options).ok(),
+            }]).await {
+                Ok(()) => crate::definition::index_cache::InputStamp::set_watcher_active(true),
+                Err(error) => {
+                    self.watch_compiler_inputs.store(false, Ordering::Relaxed);
+                    debug!("Could not watch Metal compiler inputs: {error}");
+                }
+            }
+        }
 
         let client = self.client.clone();
         tokio::spawn(async move {
@@ -151,6 +191,7 @@ impl LanguageServer for MetalLanguageServer {
         self.apply_settings(merged).await;
         self.workspace_generation.fetch_add(1, Ordering::Relaxed);
         self.include_paths_cache.clear();
+        crate::definition::index_cache::InputStamp::clear_cache();
         info!("Applied updated metal-analyzer settings");
 
         if should_start_workspace_scan {
@@ -158,6 +199,21 @@ impl LanguageServer for MetalLanguageServer {
             tokio::spawn(async move {
                 handle.index_workspace().await;
             });
+        }
+    }
+
+    async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        let raw_paths: Vec<_> = params.changes.into_iter()
+            .filter_map(|event| event.uri.to_file_path().ok())
+            .collect();
+        if raw_paths.is_empty() {
+            return;
+        }
+        let paths = tokio::task::spawn_blocking(move || {
+            raw_paths.into_iter().map(|path| normalize_path(&path)).collect::<BTreeSet<_>>()
+        }).await.unwrap_or_default();
+        if !paths.is_empty() {
+            self.refresh_compiler_inputs(paths).await;
         }
     }
 
@@ -406,6 +462,18 @@ impl LanguageServer for MetalLanguageServer {
         let filename = short_name(&uri);
         let settings = self.settings_snapshot().await;
         debug!("Saved {filename}");
+
+        if !self.watch_compiler_inputs.load(Ordering::Relaxed)
+            && let Ok(path) = uri.to_file_path()
+            && crate::server::header_owners::is_header_file(&path)
+        {
+            let normalized = tokio::task::spawn_blocking(move || normalize_path(&path))
+                .await
+                .ok();
+            if let Some(normalized) = normalized {
+                self.refresh_compiler_inputs(BTreeSet::from([normalized])).await;
+            }
+        }
 
         if settings.diagnostics.on_save {
             self.run_diagnostics(&uri).await;

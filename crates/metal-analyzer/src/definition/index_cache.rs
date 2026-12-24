@@ -116,6 +116,10 @@ impl IndexKey {
         self.inputs.values().flatten().all(|stamp| stamp.modified < started) && self.is_current()
     }
 
+    pub(super) fn uses(&self, path: &Path) -> bool {
+        self.inputs.contains_key(path)
+    }
+
     pub(super) fn matches_hashes(&self, key: &Self) -> bool {
         self.source_hash == key.source_hash && self.arguments_hash == key.arguments_hash
     }
