@@ -171,10 +171,7 @@ fn save_to_root(root: &Path, source_file: &Path, key: &IndexKey, index: &AstInde
 }
 
 fn default_cache_dir() -> PathBuf {
-    if let Some(home) = std::env::home_dir() {
-        return home.join(".metal-analyzer").join("index-cache");
-    }
-    crate::vfs::temp_dir().join("metal-analyzer-index-cache")
+    crate::vfs::cache_dir().join("index-cache")
 }
 
 fn cache_file_path(

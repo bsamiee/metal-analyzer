@@ -43,6 +43,17 @@ pub fn normalized_path(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Folder for the index cache and log: `$METAL_ANALYZER_CACHE_DIR`, `$XDG_CACHE_HOME/metal-analyzer`, `~/.cache/metal-analyzer`, else the temporary folder.
+pub fn cache_dir() -> PathBuf {
+    let folder = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|dir| dir.is_absolute());
+    folder("METAL_ANALYZER_CACHE_DIR").unwrap_or_else(|| {
+        folder("XDG_CACHE_HOME")
+            .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))
+            .unwrap_or_else(temp_dir)
+            .join("metal-analyzer")
+    })
+}
+
 pub fn temp_dir() -> PathBuf {
     let dir = std::env::temp_dir();
     if cfg!(windows) {

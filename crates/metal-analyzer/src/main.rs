@@ -55,13 +55,11 @@ fn default_log_path() -> std::path::PathBuf {
 }
 
 fn log_directory() -> std::path::PathBuf {
-    if let Some(home) = std::env::home_dir() {
-        let directory = home.join(".metal-analyzer");
-        if std::fs::create_dir_all(&directory).is_ok() {
-            return directory;
-        }
+    let directory = metal_analyzer::vfs::cache_dir();
+    match std::fs::create_dir_all(&directory) {
+        Ok(()) => directory,
+        Err(_) => metal_analyzer::vfs::temp_dir(),
     }
-    metal_analyzer::vfs::temp_dir()
 }
 
 #[tokio::main]
