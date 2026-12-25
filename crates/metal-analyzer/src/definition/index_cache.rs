@@ -14,7 +14,7 @@ use tracing::debug;
 
 use crate::{definition::AstIndex, vfs::normalized_path};
 
-const CACHE_SCHEMA_VERSION: u32 = 4;
+const CACHE_SCHEMA_VERSION: u32 = 5;
 const STAMP_CACHE_MAX_ENTRIES: usize = 8192;
 static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STAMP_CACHE: LazyLock<DashMap<PathBuf, Option<InputStamp>>> = LazyLock::new(DashMap::new);
@@ -139,8 +139,8 @@ pub(super) fn save(source_file: &Path, key: &IndexKey, index: &AstIndex) {
 
 fn load_from_root(root: &Path, source_file: &Path, key: &IndexKey) -> Option<(IndexKey, AstIndex)> {
     let cache_file = cache_file_path(root, source_file);
-    let content = std::fs::read_to_string(&cache_file).ok()?;
-    let payload = serde_json::from_str::<CachedAstIndex<IndexKey, AstIndex>>(&content).ok()?;
+    let content = zstd::decode_all(std::fs::File::open(&cache_file).ok()?).ok()?;
+    let payload = serde_json::from_slice::<CachedAstIndex<IndexKey, AstIndex>>(&content).ok()?;
     let valid = payload.schema_version == CACHE_SCHEMA_VERSION
         && payload.source_file == normalized_path_string(source_file)
         && payload.key.matches(key);
@@ -164,10 +164,10 @@ fn save_to_root(root: &Path, source_file: &Path, key: &IndexKey, index: &AstInde
         index,
     };
     let cache_file = cache_file_path(root, source_file);
-    let Ok(json) = serde_json::to_string(&payload) else {
-        return;
-    };
-    let _ = std::fs::write(cache_file, json);
+    let _ = serde_json::to_vec(&payload)
+        .map_err(std::io::Error::from)
+        .and_then(|json| zstd::encode_all(json.as_slice(), zstd::DEFAULT_COMPRESSION_LEVEL))
+        .and_then(|packed| std::fs::write(cache_file, packed));
 }
 
 fn default_cache_dir() -> PathBuf {
@@ -179,7 +179,7 @@ fn cache_file_path(
     source_file: &Path,
 ) -> PathBuf {
     let key = stable_hash_hex(&normalized_path_string(source_file));
-    root.join(format!("{key}.json"))
+    root.join(format!("{key}.json.zst"))
 }
 
 fn stable_hash_hex(input: &str) -> String {

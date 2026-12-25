@@ -37,6 +37,7 @@ walkdir = "2.5.0"
 rowan = "0.17.0"
 logos = "0.16.1"
 lsp-types = "0.97.0"
+zstd = "0.13"
 
 [dev-dependencies]
 url = "2"
