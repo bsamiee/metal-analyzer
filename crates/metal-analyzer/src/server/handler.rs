@@ -5,7 +5,7 @@ use tower_lsp::{LanguageServer, jsonrpc::Result, lsp_types::*};
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{IndexingSettings, SETTINGS_SECTION_KEY},
+    config::SETTINGS_SECTION_KEY,
     ide::lsp::{ide_location_to_lsp, ide_range_to_lsp, navigation_target_to_lsp},
     metal::{compiler::MetalCompiler, toolchain},
     progress::ProgressToken,
@@ -48,18 +48,7 @@ impl LanguageServer for MetalLanguageServer {
 
         let workspace = params.capabilities.workspace.as_ref();
         let configuration_supported = workspace.and_then(|capabilities| capabilities.configuration).unwrap_or_default();
-        let defaults = ServerSettings {
-            indexing: IndexingSettings {
-                enable: !configuration_supported,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let initial_settings = match params.initialization_options.as_ref() {
-            Some(payload) => defaults.merged_with_payload(payload),
-            None => defaults,
-        };
-        self.apply_settings(initial_settings).await;
+        self.apply_settings(ServerSettings::from_lsp_payload(params.initialization_options.as_ref())).await;
 
         if let Some(folders) = params.workspace_folders {
             *self.workspace_roots.write().await = folders;
