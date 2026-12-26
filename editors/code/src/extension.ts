@@ -194,7 +194,6 @@ function showServerVersion(): void {
 }
 
 function createLanguageClient(serverPath: string): LanguageClient {
-  const initializationOptions = buildServerInitializationOptions();
   const serverOptions: ServerOptions = {
     command: serverPath,
     args: [],
@@ -202,9 +201,9 @@ function createLanguageClient(serverPath: string): LanguageClient {
 
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: "file", language: "metal" }],
-    initializationOptions,
+    initializationOptions: () => vscode.workspace.getConfiguration().get(SERVER_NAME),
     synchronize: {
-      configurationSection: "metal-analyzer",
+      configurationSection: SERVER_NAME,
     },
     outputChannelName: "metal-analyzer",
     traceOutputChannel: vscode.window.createOutputChannel(
@@ -219,52 +218,6 @@ function createLanguageClient(serverPath: string): LanguageClient {
     serverOptions,
     clientOptions,
   );
-}
-
-function buildServerInitializationOptions(): Record<string, unknown> {
-  const config = vscode.workspace.getConfiguration("metal-analyzer");
-
-  return {
-    "metal-analyzer": {
-      formatting: {
-        enabled: config.get<boolean>("formatting.enabled", true),
-        command: config.get<string>("formatting.command", "clang-format"),
-        args: config.get<string[]>("formatting.args", []),
-      },
-      diagnostics: {
-        onType: config.get<boolean>("diagnostics.onType", true),
-        onSave: config.get<boolean>("diagnostics.onSave", true),
-        debounceMs: config.get<number>("diagnostics.debounceMs", 500),
-        scope: config.get<string>("diagnostics.scope", "openFiles"),
-      },
-      indexing: {
-        enabled: config.get<boolean>("indexing.enabled", true),
-        concurrency: config.get<number>("indexing.concurrency", 1),
-        maxFileSizeKb: config.get<number>("indexing.maxFileSizeKb", 512),
-        projectGraphDepth: config.get<number>("indexing.projectGraphDepth", 3),
-        projectGraphMaxNodes: config.get<number>(
-          "indexing.projectGraphMaxNodes",
-          256,
-        ),
-        excludePaths: config.get<string[]>("indexing.excludePaths", []),
-      },
-      compiler: {
-        includePaths: config.get<string[]>("compiler.includePaths", []),
-        extraFlags: config.get<string[]>("compiler.extraFlags", []),
-        platform: config.get<string>("compiler.platform", "auto"),
-      },
-      logging: {
-        level: config.get<string>("logging.level", "info"),
-      },
-      threadPool: {
-        workerThreads: config.get<number>("threadPool.workerThreads", 0),
-        formattingThreads: config.get<number>(
-          "threadPool.formattingThreads",
-          1,
-        ),
-      },
-    },
-  };
 }
 
 function registerClientStateSubscription(

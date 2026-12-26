@@ -48,6 +48,7 @@ pub struct MetalLanguageServer {
 
     /// Workspace root folders, populated during `initialize`.
     pub(crate) workspace_roots: RwLock<Vec<WorkspaceFolder>>,
+    pub(crate) configuration_supported: AtomicBool,
     pub(crate) watch_compiler_inputs: AtomicBool,
 
     /// Per-document diagnostics cache so we can clear them on close.
@@ -125,6 +126,7 @@ impl MetalLanguageServer {
             symbol_provider,
             document_trees,
             workspace_roots: RwLock::new(Vec::new()),
+            configuration_supported: AtomicBool::new(false),
             watch_compiler_inputs: AtomicBool::new(false),
             diagnostics_cache: DashMap::new(),
             diagnostics_generation,

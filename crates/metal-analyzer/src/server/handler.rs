@@ -5,6 +5,7 @@ use tower_lsp::{LanguageServer, jsonrpc::Result, lsp_types::*};
 use tracing::{debug, info, warn};
 
 use crate::{
+    config::{IndexingSettings, SETTINGS_SECTION_KEY},
     ide::lsp::{ide_location_to_lsp, ide_range_to_lsp, navigation_target_to_lsp},
     metal::{compiler::MetalCompiler, toolchain},
     progress::ProgressToken,
@@ -45,7 +46,19 @@ impl LanguageServer for MetalLanguageServer {
     ) -> Result<InitializeResult> {
         info!("Initializing metal-analyzer...");
 
-        let initial_settings = ServerSettings::from_lsp_payload(params.initialization_options.as_ref());
+        let workspace = params.capabilities.workspace.as_ref();
+        let configuration_supported = workspace.and_then(|capabilities| capabilities.configuration).unwrap_or_default();
+        let defaults = ServerSettings {
+            indexing: IndexingSettings {
+                enable: !configuration_supported,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let initial_settings = match params.initialization_options.as_ref() {
+            Some(payload) => defaults.merged_with_payload(payload),
+            None => defaults,
+        };
         self.apply_settings(initial_settings).await;
 
         if let Some(folders) = params.workspace_folders {
@@ -59,9 +72,10 @@ impl LanguageServer for MetalLanguageServer {
         self.compiler.set_workspace_roots(
             self.workspace_roots.read().await.iter().filter_map(|folder| folder.uri.to_file_path().ok()).collect(),
         );
+        self.configuration_supported.store(configuration_supported, Ordering::Relaxed);
         self.watch_compiler_inputs.store(
-            params.capabilities.workspace
-                .and_then(|workspace| workspace.did_change_watched_files)
+            workspace
+                .and_then(|capabilities| capabilities.did_change_watched_files.as_ref())
                 .and_then(|watch| watch.dynamic_registration)
                 .unwrap_or_default(),
             Ordering::Relaxed,
@@ -119,6 +133,25 @@ impl LanguageServer for MetalLanguageServer {
     ) {
         info!("metal-analyzer initialized");
 
+        let configuration = match self.configuration_supported.load(Ordering::Relaxed) {
+            true => self
+                .client
+                .configuration(vec![ConfigurationItem {
+                    scope_uri: None,
+                    section: Some(SETTINGS_SECTION_KEY.to_owned()),
+                }])
+                .await
+                .inspect_err(|error| debug!("Could not read workspace configuration: {error}"))
+                .ok()
+                .and_then(|values| values.into_iter().next()),
+            false => None,
+        };
+        let _ = futures::future::OptionFuture::from(configuration.map(async |payload| {
+            let settings = self.settings_snapshot().await.merged_with_payload(&payload);
+            self.apply_settings(settings).await;
+        }))
+        .await;
+
         if self.watch_compiler_inputs.load(Ordering::Relaxed) {
             let options = DidChangeWatchedFilesRegistrationOptions {
                 watchers: vec![FileSystemWatcher {
@@ -158,14 +191,9 @@ impl LanguageServer for MetalLanguageServer {
         });
 
         let settings = self.settings_snapshot().await;
-        let should_scan_workspace = settings.indexing.enable || settings.diagnostics.scope.is_workspace();
-        if !should_scan_workspace {
-            info!(
-                "Skipping workspace scan because metal-analyzer.indexing.enabled=false and \
-                 metal-analyzer.diagnostics.scope=openFiles"
-            );
+        let true = settings.indexing.enable || settings.diagnostics.scope.is_workspace() else {
             return;
-        }
+        };
 
         // Kick off project-wide indexing / diagnostics in background.
         let handle = self.clone_for_background().await;
@@ -240,7 +268,7 @@ impl LanguageServer for MetalLanguageServer {
         self.symbol_provider.scan_file(&uri, &text);
 
         let settings = self.settings_snapshot().await;
-        let diagnostics_on_type = settings.diagnostics.on_type;
+        let diagnostics_on_open = settings.diagnostics.on_type || settings.diagnostics.on_save;
         let indexing_enabled = settings.indexing.enable;
         let allow_client_info_logs = settings.logging.level.allows_info();
 
@@ -269,13 +297,11 @@ impl LanguageServer for MetalLanguageServer {
         let fname = filename.clone();
         let document_index_queue = self.document_index_queue.clone();
 
-        let diagnostics_generation_value = if diagnostics_on_type {
+        let diagnostics_generation_value = diagnostics_on_open.then(|| {
             let mut g = diagnostics_generation.entry(uri.clone()).or_insert(0);
             *g += 1;
-            Some(*g)
-        } else {
-            None
-        };
+            *g
+        });
 
         tokio::spawn(async move {
             if !provider.is_document_revision(&uri, ast_revision) {
@@ -369,6 +395,9 @@ impl LanguageServer for MetalLanguageServer {
         let diagnostics_on_type = settings.diagnostics.on_type;
         let diagnostics_debounce_ms = settings.diagnostics.debounce_ms;
         let indexing_enabled = settings.indexing.enable;
+        let true = diagnostics_on_type || indexing_enabled else {
+            return;
+        };
         let document_index_queue = self.document_index_queue.clone();
         let diag_generation = if diagnostics_on_type {
             let mut g = self.diagnostics_generation.entry(uri.clone()).or_insert(0);
@@ -499,9 +528,6 @@ impl LanguageServer for MetalLanguageServer {
             let header_owners = self.header_owners.clone();
             let owner_headers = self.owner_headers.clone();
             let document_index_queue = self.document_index_queue.clone();
-            let client = self.client.clone();
-            let fname = filename.clone();
-            let allow_client_info_logs = settings.logging.level.allows_info();
             let indexing_enabled = settings.indexing.enable;
             tokio::spawn(async move {
                 let _permit = if indexing_enabled {
@@ -537,13 +563,6 @@ impl LanguageServer for MetalLanguageServer {
                     }
                 })
                 .await;
-                if allow_client_info_logs {
-                    let _ = AssertUnwindSafe(
-                        client.log_message(MessageType::INFO, prefixed_client_message(format!("Re-indexed {fname}"))),
-                    )
-                    .catch_unwind()
-                    .await;
-                }
             });
         }
     }
