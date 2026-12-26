@@ -191,7 +191,7 @@ impl LanguageServer for MetalLanguageServer {
         });
 
         let settings = self.settings_snapshot().await;
-        let true = settings.indexing.enable || settings.diagnostics.scope.is_workspace() else {
+        let true = (settings.indexing.enable || settings.diagnostics.scope.is_workspace()) else {
             return;
         };
 
@@ -395,7 +395,7 @@ impl LanguageServer for MetalLanguageServer {
         let diagnostics_on_type = settings.diagnostics.on_type;
         let diagnostics_debounce_ms = settings.diagnostics.debounce_ms;
         let indexing_enabled = settings.indexing.enable;
-        let true = diagnostics_on_type || indexing_enabled else {
+        let true = (diagnostics_on_type || indexing_enabled) else {
             return;
         };
         let document_index_queue = self.document_index_queue.clone();
